@@ -39,6 +39,11 @@ describe('marketplace catalog region switching', () => {
     await setAssetStorageRegion('r2-global')
     expect(resolveSkillCatalogUrl()).toBe(R2_CATALOG_URL)
     expect(resolvePluginCatalogUrl()).toBe(R2_PLUGIN_CATALOG_URL)
+
+    // Custom COS only routes user asset uploads; marketplace stays on official domestic COS catalog
+    await setAssetStorageRegion('cos-custom')
+    expect(resolveSkillCatalogUrl()).toBe(COS_CN_CATALOG_URL)
+    expect(resolvePluginCatalogUrl()).toBe(COS_CN_PLUGIN_CATALOG_URL)
   })
 
   it('invalidates cached catalog automatically when dynamic catalogUrl changes', async () => {

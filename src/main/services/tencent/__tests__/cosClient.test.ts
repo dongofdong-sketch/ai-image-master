@@ -411,4 +411,168 @@ describe('tencent/cosClient', () => {
     })
     // 业务 cb 抛错不应影响完成: 没 reject 就算过。
   })
+
+  // ───────────────────── custom COS routing ─────────────────────
+  it('uploadBufferToBucket routes to custom COS without cn/ prefix or Pic-Operations by default', async () => {
+    mockPutObject.mockImplementation((_p: any, cb: any) => cb(null, {}))
+    const { setAssetStorageRegion } = await import('../../assetStorageRegion')
+    const { setCustomAssetCosConfig } = await import('../../customAssetCos')
+    const { uploadBufferToBucket } = await import('../cosClient')
+    const { imageHistoryPicOperations } = await import('../cosThumbRules')
+
+    await setCustomAssetCosConfig({
+      secretId: 'AKIDcustomcos01234567890123',
+      secretKey: 'custom-secret-key',
+      bucket: 'my-media-1398258558',
+      region: 'ap-beijing',
+    })
+    await setAssetStorageRegion('cos-custom')
+    getStsCredentials.mockClear()
+
+    const url = await uploadBufferToBucket({
+      bucket: 'image-master-1345773498',
+      region: 'ap-guangzhou',
+      key: '/image-history/2026/12/07/shot.png',
+      body: Buffer.from('img'),
+      contentType: 'image/png',
+      picOperations: imageHistoryPicOperations('image-history/2026/12/07/shot.png', 'image/png'),
+    })
+
+    expect(url).toBe('https://my-media-1398258558.cos.ap-beijing.myqcloud.com/image-history/2026/12/07/shot.png')
+    expect(getStsCredentials).not.toHaveBeenCalled()
+    expect(mockUploadBufferToR2Assets).not.toHaveBeenCalled()
+    expect(instanceCreations[0]).toMatchObject({
+      SecretId: 'AKIDcustomcos01234567890123',
+      SecretKey: 'custom-secret-key',
+    })
+    expect(instanceCreations[0].UseAccelerate).toBeUndefined()
+    const putArgs = mockPutObject.mock.calls[0][0]
+    expect(putArgs).toMatchObject({
+      Bucket: 'my-media-1398258558',
+      Region: 'ap-beijing',
+      Key: 'image-history/2026/12/07/shot.png',
+      ContentType: 'image/png',
+    })
+    expect(putArgs.Headers).toBeUndefined()
+  })
+
+  it('uploadStreamToBucket routes to custom COS and honors publicBaseUrl + enableCiThumbs + invalidation', async () => {
+    mockSliceUploadFile.mockImplementation((_p: any, cb: any) => cb(null, {}))
+    const { setAssetStorageRegion } = await import('../../assetStorageRegion')
+    const { setCustomAssetCosConfig } = await import('../../customAssetCos')
+    const { uploadStreamToBucket } = await import('../cosClient')
+    const { imageHistoryPicOperations } = await import('../cosThumbRules')
+
+    await setCustomAssetCosConfig({
+      secretId: 'AKIDcustomcos01234567890123',
+      secretKey: 'custom-secret-key-1',
+      bucket: 'my-media-1398258558',
+      region: 'ap-beijing',
+      publicBaseUrl: 'https://cdn.example.com/assets',
+      enableCiThumbs: true,
+    })
+    await setAssetStorageRegion('cos-custom')
+    getStsCredentials.mockClear()
+
+    const url = await uploadStreamToBucket({
+      bucket: 'image-master-1345773498',
+      region: 'ap-guangzhou',
+      key: 'image-history/2026/12/07/frame.png',
+      filePath: '/tmp/frame.png',
+      contentType: 'image/png',
+      picOperations: imageHistoryPicOperations('image-history/2026/12/07/frame.png', 'image/png'),
+    })
+
+    expect(url).toBe('https://cdn.example.com/assets/image-history/2026/12/07/frame.png')
+    expect(getStsCredentials).not.toHaveBeenCalled()
+    expect(mockSliceUploadFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        Bucket: 'my-media-1398258558',
+        Region: 'ap-beijing',
+        Key: 'image-history/2026/12/07/frame.png',
+        Headers: expect.objectContaining({
+          'Pic-Operations': expect.stringContaining('/image-history/2026/12/07/frame.thumb512.webp'),
+        }),
+      }),
+      expect.any(Function),
+    )
+
+    // Updating custom COS secret invalidates cached COS instance
+    await setCustomAssetCosConfig({ secretKey: 'custom-secret-key-2' })
+    await uploadStreamToBucket({
+      bucket: 'image-master-1345773498',
+      region: 'ap-guangzhou',
+      key: 'image-history/2026/12/07/frame2.png',
+      filePath: '/tmp/frame2.png',
+      contentType: 'image/png',
+    })
+    expect(instanceCreations.length).toBe(2)
+    expect(instanceCreations[1].SecretKey).toBe('custom-secret-key-2')
+  })
+
+  it('uploadBufferToBucket throws clear error when cos-custom is selected without saved config', async () => {
+    const { setAssetStorageRegion } = await import('../../assetStorageRegion')
+    const { CUSTOM_COS_NOT_CONFIGURED_ERROR, uploadBufferToBucket } = await import('../cosClient')
+    await setAssetStorageRegion('cos-custom')
+
+    await expect(
+      uploadBufferToBucket({
+        bucket: 'image-master-1345773498',
+        region: 'ap-guangzhou',
+        key: 'image-history/2026/12/07/fail.png',
+        body: Buffer.from('x'),
+      }),
+    ).rejects.toThrow(CUSTOM_COS_NOT_CONFIGURED_ERROR)
+    expect(mockPutObject).not.toHaveBeenCalled()
+  })
+
+  it('uploadBufferToBucket signs explicit custom bucket uploads even after switching region back to cos-cn', async () => {
+    mockPutObject.mockImplementation((_p: any, cb: any) => cb(null, {}))
+    const { setAssetStorageRegion } = await import('../../assetStorageRegion')
+    const { setCustomAssetCosConfig } = await import('../../customAssetCos')
+    const { uploadBufferToBucket } = await import('../cosClient')
+
+    await setCustomAssetCosConfig({
+      secretId: 'AKIDcustomcos01234567890123',
+      secretKey: 'custom-secret-key',
+      bucket: 'my-media-1398258558',
+      region: 'ap-beijing',
+    })
+    await setAssetStorageRegion('cos-cn')
+    getStsCredentials.mockClear()
+
+    const posterUrl = await uploadBufferToBucket({
+      bucket: 'my-media-1398258558',
+      region: 'ap-beijing',
+      key: 'image-history/2026/12/07/v.mp4.poster.jpg',
+      body: Buffer.from('jpg'),
+      contentType: 'image/jpeg',
+    })
+
+    expect(posterUrl).toBe(
+      'https://my-media-1398258558.cos.ap-beijing.myqcloud.com/image-history/2026/12/07/v.mp4.poster.jpg',
+    )
+    expect(getStsCredentials).not.toHaveBeenCalled()
+  })
+
+  it('uploadBufferToBucket enforces outer hardTimeoutMs and cancels hung putObject tasks', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    mockPutObject.mockImplementation((params: any, _cb: any) => {
+      params.onTaskReady?.('put-hung-1')
+      // Simulate silent network hang — callback never fires
+    })
+    const { uploadBufferToBucket } = await import('../cosClient')
+
+    await expect(
+      uploadBufferToBucket({
+        bucket: 'other-cos-bucket-1345773498',
+        region: 'ap-guangzhou',
+        key: 'image-history/hung.png',
+        body: Buffer.from('x'),
+        hardTimeoutMs: 25,
+      }),
+    ).rejects.toThrow('putObject timeout')
+
+    expect(mockCancelTask).toHaveBeenCalledWith('put-hung-1')
+  })
 })

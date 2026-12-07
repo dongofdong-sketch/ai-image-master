@@ -8,7 +8,12 @@
 // ✅ 所有方法使用 ipcRenderer.invoke 进行请求-响应通信
 //
 import { ipcRenderer, IpcRendererEvent, webUtils } from 'electron'
-import type { AssetStorageRegion } from '../shared/assetStorageRegion'
+import type {
+  AssetStorageRegion,
+  CustomAssetCosConfigInput,
+  CustomAssetCosPublicState,
+  CustomAssetCosTestResult,
+} from '../shared/assetStorageRegion'
 import type {
   SplitSubmitPayload,
   SplitConfig,
@@ -715,7 +720,7 @@ export interface ElectronAPI {
           | { requestId: string; success: false; error: string; localPath?: string },
       ) => void,
     ) => () => void
-    /** 读取当前资产与商城存储线路 (`'cos-cn'` 国内 COS / `'r2-global'` 国外 R2)。 */
+    /** 读取当前资产与商城存储线路 (`'cos-cn'` 国内 COS / `'r2-global'` 国外 R2 / `'cos-custom'` 自定义 COS)。 */
     getAssetStorageRegion: () => Promise<{ region: AssetStorageRegion }>
     /** 切换并持久化资产与商城存储线路, 立即对后续上传与商城拉取生效。 */
     setAssetStorageRegion: (
@@ -724,6 +729,22 @@ export interface ElectronAPI {
       | { ok: true; changed: boolean; region: AssetStorageRegion }
       | { ok: false; error: string }
     >
+    /** 读取自定义腾讯云 COS 的脱敏状态(绝不含明文 SecretKey)。 */
+    getCustomConfig: () => Promise<CustomAssetCosPublicState>
+    /** 校验并加密保存自定义腾讯云 COS 配置。 */
+    setCustomConfig: (
+      input: CustomAssetCosConfigInput,
+    ) => Promise<
+      | { ok: true; state: CustomAssetCosPublicState; persistedToDisk: boolean }
+      | { ok: false; error: string }
+    >
+    /** 清除自定义腾讯云 COS 凭据; 若当前正在使用自定义线路, 自动回落至国内存储桶。 */
+    clearCustomConfig: () => Promise<
+      | { ok: true; state: CustomAssetCosPublicState; region: AssetStorageRegion }
+      | { ok: false; error: string; region: AssetStorageRegion }
+    >
+    /** 端到端测试自定义 COS 上传 + 公网匿名 GET 连通性(最小权限无 DeleteObject 亦可通过)。 */
+    testCustomConfig: (input?: CustomAssetCosConfigInput) => Promise<CustomAssetCosTestResult>
   }
   // Seedance 视频生成（codex `generate_video` 工具）。经 Miau 网关提交(平台余额 /
   // 自填 Miau Key),任务进度经 `seedance:task-update` 推送驱动聊天气泡。
@@ -1812,6 +1833,20 @@ const electronAPI: ElectronAPI = {
         | { ok: true; changed: boolean; region: AssetStorageRegion }
         | { ok: false; error: string }
       >('cos:set-asset-storage-region', region),
+    getCustomConfig: () =>
+      safeInvoke<CustomAssetCosPublicState>('cos:get-custom-config'),
+    setCustomConfig: (input: CustomAssetCosConfigInput) =>
+      safeInvoke<
+        | { ok: true; state: CustomAssetCosPublicState; persistedToDisk: boolean }
+        | { ok: false; error: string }
+      >('cos:set-custom-config', input),
+    clearCustomConfig: () =>
+      safeInvoke<
+        | { ok: true; state: CustomAssetCosPublicState; region: AssetStorageRegion }
+        | { ok: false; error: string; region: AssetStorageRegion }
+      >('cos:clear-custom-config'),
+    testCustomConfig: (input?: CustomAssetCosConfigInput) =>
+      safeInvoke<CustomAssetCosTestResult>('cos:test-custom-config', input),
   },
 
   // ============ Seedance 视频生成 ============

@@ -56,7 +56,7 @@ const THUMB_WEBP_QUALITY = 85
  * 判断某次 `uploadBufferToBucket` / `uploadStreamToBucket` 是否改走 Cloudflare R2:
  * - 显式目标桶 `catimation-assets`(例如给已有 R2 视频生成封面)始终走 R2;
  * - 逻辑资产桶 `image-master-1345773498` 根据用户在设置页选择的存储线路分流:
- *   `'r2-global'` → 走 R2, `'cos-cn'`(默认) → 走腾讯云 COS;
+ *   `'r2-global'` → 走 R2, `'cos-cn'`(默认) → 走官方腾讯云 COS, `'cos-custom'` → 走自定义腾讯云 COS;
  * - 环境变量 `CATIMATION_DISABLE_R2_ASSETS=1` 保留作应急强制回落开关。
  */
 export function isR2MigratedBucket(bucket: string): boolean {

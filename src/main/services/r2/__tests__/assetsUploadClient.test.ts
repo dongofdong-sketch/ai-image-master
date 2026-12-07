@@ -51,7 +51,13 @@ describe('r2/assetsUploadClient', () => {
     expect(isR2MigratedBucket('image-master-1345773498')).toBe(true)
     expect(isR2MigratedBucket('catimation-assets')).toBe(true)
 
+    // Switching to custom COS must NOT route image-master to R2, while explicit catimation-assets stays R2
+    await setAssetStorageRegion('cos-custom')
+    expect(isR2MigratedBucket('image-master-1345773498')).toBe(false)
+    expect(isR2MigratedBucket('catimation-assets')).toBe(true)
+
     // Emergency disable overrides everything
+    await setAssetStorageRegion('r2-global')
     process.env.CATIMATION_DISABLE_R2_ASSETS = '1'
     expect(isR2MigratedBucket('image-master-1345773498')).toBe(false)
     expect(isR2MigratedBucket('catimation-assets')).toBe(false)

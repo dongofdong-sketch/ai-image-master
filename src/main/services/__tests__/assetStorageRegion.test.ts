@@ -82,6 +82,14 @@ describe('assetStorageRegion', () => {
     expect(getAssetStorageRegion()).toBe('cos-cn')
     initAssetStorageRegion(tmpDir)
     expect(getAssetStorageRegion()).toBe('r2-global')
+
+    // Custom COS region persists cleanly across restarts as well
+    const rCustom = await setAssetStorageRegion('cos-custom')
+    expect(rCustom).toEqual({ ok: true, changed: true, region: 'cos-custom' })
+    expect(normalizeAssetStorageRegion('cos-custom')).toBe('cos-custom')
+    resetAssetStorageRegionForTests()
+    initAssetStorageRegion(tmpDir)
+    expect(getAssetStorageRegion()).toBe('cos-custom')
   })
 
   it('isolates COS CN image-history keys and Pic-Operations under image-history/cn/ without double-prefixing', () => {

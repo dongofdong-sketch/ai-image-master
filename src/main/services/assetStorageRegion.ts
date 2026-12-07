@@ -1,5 +1,5 @@
 /**
- * 主进程侧「资产存储线路」(国内 COS / 国外 R2) 持久化状态。
+ * 主进程侧「资产存储线路」(国内 COS / 国外 R2 / 自定义 COS) 持久化状态。
  *
  * 参照 `customGateway.ts` 的设计:
  * - 状态在主进程 `userData/asset-storage-region.json` 独立落盘一份(不含任何密钥),

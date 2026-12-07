@@ -4,9 +4,17 @@ import { getStsCredentials, getMediaStsCredentials } from './stsCredentials'
 import { getMediaAuth } from './mediaAuth'
 import { picOperationsHeader, type PicOperations } from './cosThumbRules'
 import {
+  COS_CN_BUCKET,
+  buildCustomCosObjectUrl,
   rewriteCosCnIsolatedKey,
   rewriteCosCnPicOperations,
+  type CustomAssetCosConfig,
 } from '../../../shared/assetStorageRegion'
+import { getAssetStorageRegion } from '../assetStorageRegion'
+import {
+  getCustomAssetCosConfig,
+  onCustomAssetCosInvalidated,
+} from '../customAssetCos'
 import {
   isR2MigratedBucket,
   uploadBufferToR2Assets,
@@ -25,6 +33,16 @@ let cosInstance: CosInstance | null = null
 let stsCosInstance: CosInstance | null = null
 let stsAccelerateCosInstance: CosInstance | null = null
 let mediaStsCosInstance: CosInstance | null = null
+let customAssetCosInstance: CosInstance | null = null
+
+export const CUSTOM_COS_NOT_CONFIGURED_ERROR =
+  '当前存储线路为「自定义腾讯云 COS」，但尚未完成密钥与存储桶配置。请到「设置 → 素材与商城存储桶线路」补全配置，或切回国内/国外存储桶。'
+
+/**
+ * putObject 外层硬超时保险丝(略高于 SDK 单次 120s HTTP 超时),
+ * 防止半开 TCP 连接导致 SDK 回调永不触发而长期卡住上传队列。
+ */
+const PUT_OBJECT_HARD_TIMEOUT_MS = 150_000
 
 /**
  * 开了 COS「全球加速」的桶。往这些桶的 STS 上传**先走加速域名**
@@ -65,6 +83,41 @@ function accelerateAllowed(bucket: string): boolean {
 onCredentialsInvalidated(() => {
   cosInstance = null
 })
+
+onCustomAssetCosInvalidated(() => {
+  customAssetCosInstance = null
+})
+
+function getCustomAssetCosInstance(cfg: CustomAssetCosConfig): CosInstance {
+  if (!customAssetCosInstance) {
+    customAssetCosInstance = new (COS as any)({
+      SecretId: cfg.secretId,
+      SecretKey: cfg.secretKey,
+      Protocol: 'https:',
+      Timeout: 120000,
+    })
+  }
+  return customAssetCosInstance!
+}
+
+/**
+ * 判断本次资产桶上传是否应路由至用户配置的自定义腾讯云 COS:
+ * - 存储线路切为 `cos-custom` 且目标是逻辑默认桶 `COS_CN_BUCKET` 时, 强制走自定义 COS
+ *   (未完成配置时直接报错, 绝不静默回落到官方桶);
+ * - 若调用方显式指定了已配置的自定义桶名(如为自定义 COS 视频生成 `.poster.jpg` 封面),
+ *   无论当前线路切换与否均使用该自定义 COS 密钥签名。
+ */
+function resolveCustomAssetCosTarget(bucket: string): CustomAssetCosConfig | null {
+  const custom = getCustomAssetCosConfig()
+  if (getAssetStorageRegion() === 'cos-custom' && bucket === COS_CN_BUCKET) {
+    if (!custom) throw new Error(CUSTOM_COS_NOT_CONFIGURED_ERROR)
+    return custom
+  }
+  if (custom && bucket === custom.bucket) {
+    return custom
+  }
+  return null
+}
 
 function getCosInstance(): CosInstance {
   if (!cosInstance) {
@@ -276,12 +329,117 @@ export interface UploadBufferToBucketOptions {
   key: string
   body: Buffer
   contentType?: string
+  /** 外层硬超时保险丝(默认 150s, 防止半开连接无限挂起)。 */
+  hardTimeoutMs?: number
   /**
    * 数据万象「上传时处理」规则(见 cosThumbRules.ts):万象在存原图的同时把缩略图
    * 存成桶里的独立对象。处理失败**不能**拖垮上传 —— 带头的请求出错时会去掉头
    * 原样重传一次,原图照常落桶,只是没有持久化缩略图(读侧回落实时 imageMogr2)。
    */
   picOperations?: PicOperations
+}
+
+function putObjectWithTimeout(
+  cos: CosInstance,
+  op: string,
+  params: Record<string, unknown>,
+  ctx: Record<string, unknown>,
+  hardTimeoutMs: number,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false
+    let taskId: string | undefined
+    const safeCancel = (): void => {
+      if (!taskId) return
+      try { cos.cancelTask?.(taskId) } catch { /* SDK 内部可能已 cleanup */ }
+    }
+    const hardTimer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      logCosError(
+        `${op}-timeout`,
+        new Error(`putObject 超过 ${hardTimeoutMs}ms 仍未完成`),
+        { ...ctx, taskId },
+      )
+      safeCancel()
+      reject(new Error('putObject timeout'))
+    }, hardTimeoutMs)
+    hardTimer.unref?.()
+
+    cos.putObject(
+      {
+        ...params,
+        onTaskReady: (id: string) => {
+          taskId = id
+        },
+      },
+      (err: any) => {
+        if (settled) return
+        settled = true
+        clearTimeout(hardTimer)
+        if (err) {
+          logCosError(op, err, ctx)
+          safeCancel()
+          reject(err)
+          return
+        }
+        resolve()
+      },
+    )
+  })
+}
+
+function sliceUploadWithTimeout(
+  cos: CosInstance,
+  op: string,
+  params: Record<string, unknown>,
+  ctx: Record<string, unknown>,
+  hardTimeoutMs: number,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    // round-5 加固(同 uploadStream): 抓 taskId 以便异常分支显式 cancelTask,
+    // 强制 SDK evict 内部 TaskInfo Map 里的文件 fd。taskId 属于发起这一次上传的那个实例
+    // (默认域名、加速域名、自定义 COS 各是独立实例),所以 cancel 必须打在同一个 `cos` 上。
+    let settled = false
+    let taskId: string | undefined
+    const safeCancel = (): void => {
+      if (!taskId) return
+      try { cos.cancelTask?.(taskId) } catch { /* SDK 内部可能已 cleanup */ }
+    }
+    const hardTimer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      logCosError(
+        `${op}-timeout`,
+        new Error(`sliceUploadFile 超过 ${hardTimeoutMs}ms 仍未完成`),
+        { ...ctx, taskId },
+      )
+      safeCancel()
+      reject(new Error('sliceUploadFile timeout'))
+    }, hardTimeoutMs)
+    hardTimer.unref?.()
+
+    cos.sliceUploadFile(
+      {
+        ...params,
+        onTaskReady: (id: string) => {
+          taskId = id
+        },
+      },
+      (err: any) => {
+        if (settled) return
+        settled = true
+        clearTimeout(hardTimer)
+        if (err) {
+          logCosError(op, err, ctx)
+          safeCancel()
+          reject(err)
+          return
+        }
+        resolve()
+      },
+    )
+  })
 }
 
 /**
@@ -322,10 +480,9 @@ async function withPicOperationsFallback(
  * slash (if any) is stripped from the key both in the SDK call and the
  * URL — COS keys must not start with `/`.
  *
- * Authorized via **STS temporary credentials**, so this path works for every
- * end user without a bundled permanent key. That's the fix for "history images
- * vanish after reopen": the upload now actually succeeds in production, so the
- * stored link is a permanent COS URL instead of an expiring model URL.
+ * Authorized via **STS temporary credentials** on the official COS route,
+ * or via the user's dedicated encrypted permanent credentials when storage
+ * region is switched to `cos-custom`.
  */
 export async function uploadBufferToBucket(opts: UploadBufferToBucketOptions): Promise<string> {
   if (isR2MigratedBucket(opts.bucket)) {
@@ -336,32 +493,51 @@ export async function uploadBufferToBucket(opts: UploadBufferToBucketOptions): P
       picOperations: opts.picOperations,
     })
   }
+  const hardTimeoutMs = opts.hardTimeoutMs ?? PUT_OBJECT_HARD_TIMEOUT_MS
+  const custom = resolveCustomAssetCosTarget(opts.bucket)
+  if (custom) {
+    const Key = opts.key.replace(/^\/+/, '')
+    const picOperations = custom.enableCiThumbs ? opts.picOperations : undefined
+    const ctx = { Bucket: custom.bucket, Region: custom.region, Key, custom: true }
+    const cos = getCustomAssetCosInstance(custom)
+    await withPicOperationsFallback('uploadBufferToBucket', ctx, picOperations, (Headers) =>
+      putObjectWithTimeout(
+        cos,
+        'uploadBufferToBucket',
+        {
+          Bucket: custom.bucket,
+          Region: custom.region,
+          Key,
+          Body: opts.body,
+          ContentType: opts.contentType,
+          ...(Headers ? { Headers } : {}),
+        },
+        ctx,
+        hardTimeoutMs,
+      ),
+    )
+    return buildCustomCosObjectUrl(custom, Key)
+  }
   await ensureStsCredentials()
   const Key = rewriteCosCnIsolatedKey(opts.bucket, opts.key)
   const picOperations = rewriteCosCnPicOperations(opts.bucket, opts.picOperations)
   const ctx = { Bucket: opts.bucket, Region: opts.region, Key }
   await withPicOperationsFallback('uploadBufferToBucket', ctx, picOperations, (Headers) =>
     withAccelerateFallback('uploadBufferToBucket', ctx, opts.bucket, (cos) =>
-      new Promise<void>((resolve, reject) => {
-        cos.putObject(
-          {
-            Bucket: opts.bucket,
-            Region: opts.region,
-            Key,
-            Body: opts.body,
-            ContentType: opts.contentType,
-            ...(Headers ? { Headers } : {}),
-          },
-          (err: any) => {
-            if (err) {
-              logCosError('uploadBufferToBucket', err, ctx)
-              reject(err)
-              return
-            }
-            resolve()
-          },
-        )
-      }),
+      putObjectWithTimeout(
+        cos,
+        'uploadBufferToBucket',
+        {
+          Bucket: opts.bucket,
+          Region: opts.region,
+          Key,
+          Body: opts.body,
+          ContentType: opts.contentType,
+          ...(Headers ? { Headers } : {}),
+        },
+        ctx,
+        hardTimeoutMs,
+      ),
     ),
   )
   // 链接永远是默认域名,哪怕这次是经加速域名传上去的(见 ACCELERATE_BUCKETS 的注释)。
@@ -393,13 +569,10 @@ export interface UploadStreamToBucketOptions {
 
 /**
  * Slice/multipart upload a file **from disk** to an arbitrary COS bucket using
- * **STS temporary credentials** — the production-safe path that works for every
- * end user (no bundled permanent key). Mirrors {@link uploadBufferToBucket} but
+ * **STS temporary credentials** (official route) or the user's custom COS
+ * credentials (`cos-custom` route). Mirrors {@link uploadBufferToBucket} but
  * streams from `filePath` via `sliceUploadFile`, so we never hold the whole file
- * in a Node Buffer (that's what capped understand uploads at 200MB). The STS
- * policy already authorizes the full multipart action set scoped to
- * `image-history/*` (see serverless/sts-cos/index.js), so the Key MUST stay
- * under that prefix.
+ * in a Node Buffer.
  *
  * Returns the canonical public https URL of the uploaded object.
  */
@@ -414,59 +587,54 @@ export async function uploadStreamToBucket(opts: UploadStreamToBucketOptions): P
       picOperations: opts.picOperations,
     })
   }
+  const hardTimeoutMs = opts.hardTimeoutMs ?? SLICE_UPLOAD_HARD_TIMEOUT_MS
+  const custom = resolveCustomAssetCosTarget(opts.bucket)
+  if (custom) {
+    const Key = opts.key.replace(/^\/+/, '')
+    const picOperations = custom.enableCiThumbs ? opts.picOperations : undefined
+    const ctx = { Bucket: custom.bucket, Region: custom.region, Key, filePath: opts.filePath, custom: true }
+    const cos = getCustomAssetCosInstance(custom)
+    await withPicOperationsFallback('uploadStreamToBucket', ctx, picOperations, (Headers) =>
+      sliceUploadWithTimeout(
+        cos,
+        'uploadStreamToBucket',
+        {
+          Bucket: custom.bucket,
+          Region: custom.region,
+          Key,
+          FilePath: opts.filePath,
+          ContentType: opts.contentType,
+          ...(Headers ? { Headers } : {}),
+          onProgress: opts.onProgress,
+        },
+        ctx,
+        hardTimeoutMs,
+      ),
+    )
+    return buildCustomCosObjectUrl(custom, Key)
+  }
   await ensureStsCredentials()
   const Key = rewriteCosCnIsolatedKey(opts.bucket, opts.key)
   const picOperations = rewriteCosCnPicOperations(opts.bucket, opts.picOperations)
-  const hardTimeoutMs = opts.hardTimeoutMs ?? SLICE_UPLOAD_HARD_TIMEOUT_MS
 
   const ctx = { Bucket: opts.bucket, Region: opts.region, Key, filePath: opts.filePath }
   await withPicOperationsFallback('uploadStreamToBucket', ctx, picOperations, (Headers) =>
     withAccelerateFallback('uploadStreamToBucket', ctx, opts.bucket, (cos) =>
-      new Promise<void>((resolve, reject) => {
-        // round-5 加固(同 uploadStream): 抓 taskId 以便异常分支显式 cancelTask,
-        // 强制 SDK evict 内部 TaskInfo Map 里的文件 fd。taskId 属于发起这一次上传的那个实例
-        // (默认域名与加速域名是两个实例),所以 cancel 必须打在同一个 `cos` 上,且每次尝试各记各的。
-        let taskId: string | undefined
-        const safeCancel = (): void => {
-          if (!taskId) return
-          try { cos.cancelTask(taskId) } catch { /* SDK 内部可能已 cleanup */ }
-        }
-        const hardTimer = setTimeout(() => {
-          logCosError(
-            'uploadStreamToBucket-timeout',
-            new Error(`sliceUploadFile 超过 ${hardTimeoutMs}ms 仍未完成`),
-            { ...ctx, taskId },
-          )
-          safeCancel()
-          reject(new Error('sliceUploadFile timeout'))
-        }, hardTimeoutMs)
-        hardTimer.unref?.()
-
-        cos.sliceUploadFile(
-          {
-            Bucket: opts.bucket,
-            Region: opts.region,
-            Key,
-            FilePath: opts.filePath,
-            ContentType: opts.contentType,
-            ...(Headers ? { Headers } : {}),
-            onProgress: opts.onProgress,
-            onTaskReady: (id: string) => {
-              taskId = id
-            },
-          },
-          (err: any) => {
-            clearTimeout(hardTimer)
-            if (err) {
-              logCosError('uploadStreamToBucket', err, ctx)
-              safeCancel()
-              reject(err)
-              return
-            }
-            resolve()
-          },
-        )
-      }),
+      sliceUploadWithTimeout(
+        cos,
+        'uploadStreamToBucket',
+        {
+          Bucket: opts.bucket,
+          Region: opts.region,
+          Key,
+          FilePath: opts.filePath,
+          ContentType: opts.contentType,
+          ...(Headers ? { Headers } : {}),
+          onProgress: opts.onProgress,
+        },
+        ctx,
+        hardTimeoutMs,
+      ),
     ),
   )
   // 链接永远是默认域名,哪怕这次是经加速域名传上去的(见 ACCELERATE_BUCKETS 的注释)。

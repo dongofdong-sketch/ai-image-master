@@ -1,5 +1,5 @@
 // src/main/index.ts - Electron 主进程 (TypeScript)
-import { app, BrowserWindow, ipcMain, dialog, Menu, shell, nativeTheme, net, clipboard, ClipboardItem, nativeImage } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, Menu, shell, nativeTheme, net, clipboard, ClipboardItem, nativeImage, safeStorage } from 'electron'
 import * as path from 'path'
 import * as fs from 'fs'
 import { randomBytes } from 'node:crypto'
@@ -86,6 +86,17 @@ import {
   initAssetStorageRegion,
   setAssetStorageRegion,
 } from './services/assetStorageRegion'
+import {
+  clearCustomAssetCosConfig,
+  getCustomAssetCosPublicState,
+  initCustomAssetCos,
+  setCustomAssetCosConfig,
+  testCustomAssetCosConfig,
+} from './services/customAssetCos'
+import {
+  DEFAULT_ASSET_STORAGE_REGION,
+  type CustomAssetCosConfigInput,
+} from '../shared/assetStorageRegion'
 import { initSeedanceRuntime, registerSeedanceRendererIpc } from './services/seedance/runtime'
 import { getCatimationBridgeEntryPath } from './mcp/bridge'
 import type { CatimationMcpLaunchInfo } from './agent/codexLaunch'
@@ -1355,7 +1366,11 @@ app.whenReady().then(async () => {
   // 所以改成「启动时异步预热一次,此后同步读缓存」。预热之前读到的只会是「没有凭证」,
   // 渲染进程一加载就会去问登录态 —— 所以必须赶在 `createWindow()` 之前完成。
   // 两个都不会 reject(读不出来就是「没有凭证」),不需要 try/catch。
-  await Promise.all([initAuthCredential(), initTencentCredentials()])
+  await Promise.all([
+    initAuthCredential(),
+    initTencentCredentials(),
+    initCustomAssetCos(app.getPath('userData'), safeStorage),
+  ])
 
   // 设置页「自定义网关」的开关 / 地址(只有这两样,不含密钥)。要赶在 Codex 拉起与视频任务轮询
   // 之前读进来 —— 渲染端要等窗口加载完才会推送,而那之前主进程就可能去重连一个跑在自定义网关
@@ -2304,6 +2319,26 @@ ipcMain.handle('cos:get-asset-storage-region', async () => {
 
 ipcMain.handle('cos:set-asset-storage-region', async (_event, region: unknown) => {
   return setAssetStorageRegion(region)
+})
+
+ipcMain.handle('cos:get-custom-config', async () => {
+  return getCustomAssetCosPublicState()
+})
+
+ipcMain.handle('cos:set-custom-config', async (_event, input: CustomAssetCosConfigInput) => {
+  return setCustomAssetCosConfig(input)
+})
+
+ipcMain.handle('cos:clear-custom-config', async () => {
+  const res = await clearCustomAssetCosConfig()
+  if (res.ok && getAssetStorageRegion() === 'cos-custom') {
+    await setAssetStorageRegion(DEFAULT_ASSET_STORAGE_REGION)
+  }
+  return { ...res, region: getAssetStorageRegion() }
+})
+
+ipcMain.handle('cos:test-custom-config', async (_event, input?: CustomAssetCosConfigInput) => {
+  return testCustomAssetCosConfig(input)
 })
 
 // Shell helpers (clipboard / save dialog) — used by the Codex Agent Lightbox.
